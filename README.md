@@ -85,3 +85,10 @@ env $COMMON LOG_DIR=/data/tmp/di-bench RUN_ID=natdec2r NEXTN=3 \
 - 1Cat native-runtime：https://github.com/1CatAI/1Cat-vLLM-Gaudi （tools/communication/patches/native-runtime/）
 - 其他 Gaudi2 方案：haohervchb/Gaudi2-dsv41（4 卡 Direct-SCAL C++20，C1 124–176 tok/s，prefill 12.5k@16K）、abotsis/wright、JChen-318/GaudiInfer、tracycam/GaudiRT
 - 1214 社区方案（NVIDIA DGX Spark 等）：MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks、knapcio/ds41-fast 等
+
+
+---
+
+## 2026-12-19 update
+
+See [2026-12-19-optimization-report.md](2026-12-19-optimization-report.md) (Chinese): C128 first PASS (1171.8 tok/s), 1017 vs 1214 dealignai/OpenUncensored decode results, 1M-context wright benchmarking (DSpark-3 + FP8 KV), prefill tuning and next-step plan.
