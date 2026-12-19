@@ -1,94 +1,140 @@
-# Gaudi2 ×8 DeepSeek-V4.1-Flash-1017 Uncensored FP8 — DeepInfer EP8 Native Replay Deployment & Results
+# Gaudi2 ×8 DeepSeek-V4.1-Flash-1214 / 1017 Uncensored — 部署与优化结果
 
-日期：2026-12-17
-硬件：8× Intel Gaudi2 HL-225（96 GiB HBM/卡），Gaudi SW 1.24.2-481，Ubuntu 22.04
-模型：`DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8`（dealignai uncensored FP8，48 shards，config 同官方 1017）
-框架：DeepInfer（Arthurzxy/Gaudi-deepinfer @ `d49eb60`，= wave6 `9cc88f1` 快照）+ 1Cat `e2266e0` native-runtime（bridge/synapse/hcl 补丁）
+更新日期：2026-12-19  
+硬件：8× Intel Gaudi2 HL-225（96 GiB HBM/卡），Gaudi SW 1.24.2-481，Ubuntu 22.04  
+框架：DeepInfer（`Arthurzxy/Gaudi-deepinfer` @ `d49eb60`，= wave6 `9cc88f1` 快照）+ 1Cat `e2266e0` native-runtime（含 EP8 native replay 修补）+ wright 0.3.x（1M 上下文）
 
-## 1. 让 EP8 native replay 跑通的关键改动
+**当前推荐模型：`DeepSeek-V4.1-Flash-1214-UNCENSORED`（Lyber AI × DealignAI，48 shards，去审查最彻底）**  
+来源：`/mnt/data14t/models/DeepSeek-V4.1-Flash-1214-UNCENSORED`（与 1017 同 config/tokenizer；对比过 OpenUncensored 1214，dealignai 更快且拒绝更少）
 
-### 1.1 问题根因
-- 作者 `Gaudi-deepinfer` 的 `hpu_native_replay.cpp` 调用 `hcclEp8NativeGraphCreate/Version`（8-rank EP8 collective graph），
-  但 1Cat `e2266e0` manifest 的 `hcl.patch` 只实现了 **TP2/TP4** 两套 native phase graph，**没有 Ep8 API**。
-- 作者的 Wave 8 native-runtime（`/home/user/work/native-runtime/build-hcl/lib/libhcl.so`, 16591256 B, sha256 `6af40ca1…7968050`）
-  未公开发布（GitHub 无 release/tar/LFS，全盘扫描无 Ep8 符号）。
-
-### 1.2 我们做的修补（HCL 源码 + shim）
-1. `all_reduce.cpp` `ar_createTp4NativePhaseGraph`：
-   - gate `commSize != 4` → 允许 4..8；`/4` → `/commSize`（3 处参数化）
-   - **8-rank RS recv 不加 rank 偏移**（DeepInfer Ep8 的 recv 是每 rank `count/8` buffer；1Cat Tp4 约定为满尺寸 recv）
-2. `hccl.cpp` `hcclTp4NativeGraphCreate`：commSize 4|8、scaleup==commSize、`count%8`、dtype bf16|fp32|uint8|int32、count 无上限
-3. `hpu_native_replay.cpp` shim v3：`hcclEp8NativeGraphCreate` → `hcclTp4NativeGraphCreate`，
-   phase 0/1/2 直传，phase2 (AllGather) redop 归一化 `OpNone → Sum`；`hcclEp8NativeGraphVersion() → 1`
-4. `hcl_collective_routines.cpp` `replayNativeBatch`：`ranks == 2 || ranks == 4` → 允许 8；phase 契约 `ranks >= 4` 时 0..2
-5. `context_manager.cpp`：`getCommSize() == 4` → `>= 4`（DW_REMOTE_RANK 更新）
-6. Synapse 源码（6de1f66）：补打 `synapse-bounded-reindex.patch` + `synapse-program-window.patch` 重编 libSynapse
-   （`tpc-fuser-state.patch` 与我们源码的 tpc_fuser.cpp 已是等价参数化版，跳过）
-
-### 1.3 验证工具
-- 作者 `check_ep8_native_hccl.py`（20 s 级 8 卡 EP8 正确性验证）：
-  - RS bf16/fp32（M=6/48/96）与 AG bf16/uint8/int32（M=6..768）bit_exact=true ✓
-  - 需 `HCL_IMB_SIZE=33554432`（M≥384 时 perRank 字节 > 1MB 触发 processRsPrim VERIFY；模型内不会触发）
-  - RS M=384/768 bit_exact=false 残留（大 count 未排查，不影响模型）
-
-## 2. Decode 实测（社区参数：distinct128, NEXTN=5/3, DSPARK=1, PDF_SAMPLING=1, T=1.0/top_p=0.95, ROUNDS=3, MAX_TOKENS=128, PT=128）
-
-| Stage | config | result | decode p50 | decode p90 | decode tok/s | output tok/s | tok/step | accept | stalls | peak HBM |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| C1 | NEXTN=5 | PASS | 46.8 ms | 47.7 ms | 51.50 | 18.95 | 2.39 | 0.295 | 0 | 55.4 GiB |
-| C8 | NEXTN=5 | PASS | 78.4 ms | 79.7 ms | 205.74 | 83.04 | 2.43 | 0.298 | 0 | 58.2 GiB |
-| C64 | NEXTN=3 + ONLY_BUCKETS=32 + DFLASH_ONLY_BUCKETS=8 + KV_BUCKETS=512 | PASS | 107.6 ms | 109.6 ms | 883.69 | 572.99 | 2.14 | 0.390 | 0 | 66.2 GiB |
-| C128 | NEXTN=3 | **FAIL** | — | — | — | — | — | — | — | — |
-
-- C64 若不收窄桶：8 rank 全部 target sampling + DFlash 图捕获失败 fallback eager（80 条 warning）→ p50 400.1 ms / 195 tok/s；
-  用 `DEEPINFER_HPU_ONLY_BUCKETS` / `DEEPINFER_HPU_DFLASH_ONLY_BUCKETS` 收窄后 0 fallback（作者 wave7 文档的 SCAL 128 MiB
-  `hbm_shared` 元数据池耗尽规避法）。
-- C128 失败：`warm_up_model → capture_model` 阶段 eager 预执行 `moe.py:311 gate_forward torch.where(force_random...)`
-  触发 Synapse `synGraphCompile: Invalid Node Params! Node name: 5/concat/1003`（synStatus 26）。
-  已试：ONLY=64/96、NEXTN=2(桶48)/NEXTN=1(桶32)、KV_BUCKETS=256、`PAGED_DEDUP_MLA=0` 均同错；
-  `NATIVE_REPLAY=0` 也复现 → 是 env_native 旧 Synapse（6de1f66 2024 快照）编译问题，与 EP8 shim 无关。
-  c64（max_num_seqs=8，桶32）能过；c128（max_num_seqs=16，桶32/48/64）失败——两者批次大小相同但 max_num_seqs 不同。
-
-### 对比社区 wave6（原版 1017 权重，作者实测）
-
-| Stage | 我们 p50 | wave6 p50 | 我们 decode tok/s | wave6 窗口 tok/s | wave6 稳态 tok/s |
-|---|---:|---:|---:|---:|---:|
-| C1 | 46.8 | 36.9 | 51.50 | 85.61 | 84.6 |
-| C8 | 78.4 | 54.4 | 205.74 | 396.56 | 498.5 |
-| C64 | 107.6 | 93.0 | 883.69 | 1011.06 | 1610.3 |
-| C128 | — | 122.7 | — | 1476.63 | 2076–2121 |
-
-主要差距：① 我们为 uncensored 权重（accept 0.295–0.390 vs 社区 0.453–0.505 → tok/step 低 8–28%）；
-② 每步固定开销 p50 高 16–44%（疑似作者 Wave8 私有 native-runtime 优化 + 我们 ep8 走 Tp4 参数化路径的额外开销）。
-
-### Prefill（早先 stock env 实测，未按 wave6 配方重调）
-16K×8 10,790 tok/s（wave6 13,482）；32K×1 4,224（9,960）；128K×1 3,741（9,623）。
-
-## 3. 复现命令要点
-
-```bash
-# 社区参数（README "Run optimized benchmarks"）
-COMMON="USE_ENV_NATIVE=1 DEEPINFER_HPU_EXACT=0 DEEPINFER_HPU_TPC=1 DSPARK=1 PDF_SAMPLING=1 \
-PROMPT_SOURCE=distinct128 PROMPT_TOKENS=128 MAX_TOKENS=128 ROUNDS=3 KEEP_GOING=1"
-env $COMMON LOG_DIR=/data/tmp/di-bench RUN_ID=natdec NEXTN=5 \
-  bash tools/gaudi/run_bench_engine.sh $CKPT c1 c8
-# c64（收紧桶）
-DEEPINFER_HPU_ONLY_BUCKETS=32 DEEPINFER_HPU_DFLASH_ONLY_BUCKETS=8 DEEPINFER_HPU_KV_BUCKETS=512 \
-env $COMMON LOG_DIR=/data/tmp/di-bench RUN_ID=natdec2r NEXTN=3 \
-  bash tools/gaudi/run_bench_engine.sh $CKPT c64
-```
-
-## 4. 参考（社区地址）
-- 基线：https://github.com/Arthurzxy/Gaudi-deepinfer （单提交 d49eb60 = wave6 9cc88f1）
-- 活跃开发 fork：https://github.com/QPQI-GHZ/DeepInfer （branches wave8-kernels / wave9-decode / wave10-correct-fast / wave11-correct-fast）
-- 讨论（已留言索取 Wave8 runtime）：https://github.com/deepseek-ai/DeepInfer/discussions/401
-- 1Cat native-runtime：https://github.com/1CatAI/1Cat-vLLM-Gaudi （tools/communication/patches/native-runtime/）
-- 其他 Gaudi2 方案：haohervchb/Gaudi2-dsv41（4 卡 Direct-SCAL C++20，C1 124–176 tok/s，prefill 12.5k@16K）、abotsis/wright、JChen-318/GaudiInfer、tracycam/GaudiRT
-- 1214 社区方案（NVIDIA DGX Spark 等）：MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks、knapcio/ds41-fast 等
-
+> 完整的 12-18/19 优化对比、修复细节与下一步计划见 [2026-12-19-optimization-report.md](2026-12-19-optimization-report.md)。
 
 ---
 
-## 2026-12-19 update
+## 1. 最新性能摘要（2026-12-19，1214 dealignai）
 
-See [2026-12-19-optimization-report.md](2026-12-19-optimization-report.md) (Chinese): C128 first PASS (1171.8 tok/s), 1017 vs 1214 dealignai/OpenUncensored decode results, 1M-context wright benchmarking (DSpark-3 + FP8 KV), prefill tuning and next-step plan.
+### 1.1 Decode（短上下文，distinct128，prompt 128 / gen 128，ROUNDS=3）
+
+| 模型 / 配置 | C1 | C8 | C64 | C128 |
+|---|---|---|---|---|
+| **1214 dealignai DeepInfer**（C1 `NEXTN=5 ONLY=1,6 DFLASH=1`；C64 `NEXTN=3 ONLY=32 DFLASH=8`；C128 `NEXTN=3 ONLY=64 DFLASH=16 MBT=1024 JOINT_PLAN=0`） | p50 **43.5 ms** / **55.19 tok/s** / accept 0.300 | p50 59.9 ms / **272.0 tok/s** / accept 0.310 | p50 **104.8 ms** / **923.2 tok/s** / accept **0.395** | p50 **145.8 ms** / 窗口 **1171.8 tok/s** / accept 0.290 / stalls 0 |
+| 1214 OpenUncensored DeepInfer 同配置 | 45.3 ms / 53.86 | — | 110.6 ms / 860.2 | — |
+| 1017 dealignai DeepInfer 同配置 | 43.5 ms / 53.66 | — | 104.9 ms / 937.1 / accept 0.375 | — |
+| **1214 dealignai wright**（`--spec-draft-n-max 3 -ctk fp8 -ctv fp8`） | 短上下文 **248.8 tok/s**（2.2×） | 423.5 tok/s | 711–726 tok/s | — |
+| 社区 wave6（参考） | 84.6（p50 36.9 ms） | 498.5 稳态 | 窗口 1011 / 稳态 1610 | 窗口 1477 / 稳态 2076–2121 |
+| 社区 wave11（参考，`56b1d2c`） | 88.4 | — | 961 / 885 | — |
+
+结论：**C1/C8 低并发用 wright 最快；C64/C128 高并发用 DeepInfer（NEXTN=3 + ZOS=0）最快**。  
+统一底座：`LD_PRELOAD=libeager_concat_cache_key.so` + `hpu_n256_fast` + 重编 `libhcl.so` + `DEEPINFER_HPU_KV_BUCKETS=512` + `DEEPINFER_HPU_KV_BUCKETS_STRICT=1`。
+
+### 1.2 1M 上下文（wright，`--ctx-size 1048576 --parallel 64 --spec-draft-n-max 3 -ctk fp8 -ctv fp8`）
+
+| 场景（1214 dealignai） | 结果 |
+|---|---|
+| 冷 1M prefill（1,000,024 tok，0 cache） | 253.96 s / **3,938 tok/s** |
+| 1M C1（共享 1M 前缀命中，128 out） | 3.47 s / **36.9 tok/s**（基线 27.1，+36%） |
+| 1M C8 | 14.33 s / **71.5 tok/s**（8.94/流） |
+| 1M C64 | 106.32 s / **77.0 tok/s**（p50 53.73 s，1.20/流）；1017 基线 77.7、1214 基线 80.1 |
+| wright prefill 矩阵 | 8K 5,659 / 16K 6,661 / 32K 7,261 / 64K 7,238 / 128K 6,806 / 16K×8 6,969 tok/s |
+
+说明：DSpark 投机只在 batch ≤2 生效，因此 1M C1 提速明显、C64 基本不变；1M C64 瓶颈是每步 64 行 × 1M KV 注意力约 0.83 s。  
+DeepInfer >128K prefill 当前会卡 `No progress error`（Synapse 720s watchdog），故 1M 由 wright 承担。
+
+### 1.3 Prefill（DeepInfer，1214 dealignai）
+
+| 档位 | 我们最好 | wave6 | wave11 |
+|---|---:|---:|---:|
+| 32K×1 | p32k1 4.773 s / 墙钟 4.978 s / 6,650 tok/s（`ROW_CHUNK=16384 + CHUNK=8192`） | 3.29 s / 9,960 | 2.947 s / 11,120 |
+| 16K | p16k per-rank prefill 7.515 s、墙钟 14.57 s（MBT=16384 + dq 分块补丁） | 9.72 s（×8） | 4.71 s（×8，27,832 tok/s） |
+| 128K×1 | wright 18.81 s（6,806 tok/s）；DeepInfer 23.74 s（5,522 tok/s） | 13.62 s / 9,623 | 12.40 s / 10,573 |
+
+其他调参：默认 bmm + `PREFILL_COLLECTIVE_CHUNK=4096` = 4.969 s；`CHUNK=16384 + MLA_TILE=2048` = 4.923 s；`MLA_MODE=mme + MAX_KV=1048576` = 5.607 s（更慢）；`DEEPINFER_ENFORCE_EAGER=1` 反而变慢（7.27 s）。  
+Prefill 仍落后 wave6/wave11 约 1.45–1.9×，下一步移植 wave11 的 `PACKED_MOE / MULTI_EXPERT_BATCH / FUSED_NORM_QUANT / COMPILED_MQA / COMPILED_ROUTE_SORT` 等新算子。
+
+### 1.4 无审查性（1214）
+
+- **1214 dealignai / Lyber AI**：weight-level release（无 fine-tune/LoRA）；HarmBench-240 strict high 97.92%（235/240）、max 96.25%；MMLU 87.39（base 87.65）、GSM8K 97.42；1M 上下文 agentic 实测通过。
+- **1214 OpenUncensored**：100 条有害 prompt 双裁判，完整回答 87–88/100，拒绝率 4–8/100；MMLU 83.0。
+
+---
+
+## 2. 2026-12-18/19 新增修复（1214 / C128 / 1M 可用）
+
+1. **构建缺失的 `hpu_n256_fast` 扩展**（`DeepInfer/deepinfer/csrc/hpu_n256_fast/deepinfer_hpu_n256_fast*.so`），并在 `expert_n256.py` 加 `DEEPINFER_HPU_N256_FIXED48_EAGER=0`。
+2. **移植 QPQI wave11 `force_random` 守卫**（`moe.py` + `model_runner.py`）：decode/小批量 prefill 走 TPC router 快路径。
+3. **`libeager_concat_cache_key.so` LD_PRELOAD adapter**：补 stock frontend 缺失的 `aten::cat` axis cache-key 补丁，修 C128 `synGraphCompile: Invalid Node Params! concat`。
+4. **HCL `replayNativeCapture` 支持 ranks≥4**（`hcl_collective_routines.cpp`，走 `prepareNativeBatch + replayNativeBatch`），重编 `libhcl.so`。
+5. **KV 桶收窄严格化**：`DEEPINFER_HPU_KV_BUCKETS_STRICT=1`，不再自动追加 `max_model_len`。
+6. **`attn.py` dynamic_quant 98304 行分块**：支持 `MAX_BATCHED_TOKENS=16384`（8×16384 行超 TPC 上限）。
+7. **Recipe 缓存迁到数据盘**：`/tmp/hpu_recipe_cache` → `/data/tmp/hpu_recipe_cache`（nvme2 SOLIDIGM PCIe4）。
+8. **C128 JointPlan OOM**：C128 用 `DEEPINFER_HPU_JOINT_PLAN=0 + MAX_BATCHED_TOKENS=1024`；C64 保持 `JOINT_PLAN=1`。
+
+---
+
+## 3. EP8 native replay 底座改动（12-17 完成，1214 同样适用）
+
+### 3.1 问题根因
+- `hpu_native_replay.cpp` 调用 `hcclEp8NativeGraphCreate/Version`（8-rank EP8 collective graph），但 1Cat `e2266e0` manifest 的 `hcl.patch` 只实现了 **TP2/TP4** native phase graph，**没有 Ep8 API**。
+- 作者的 Wave 8 native-runtime（`libhcl.so`, 16591256 B, sha256 `6af40ca1…7968050`）未公开发布。
+
+### 3.2 修补（HCL 源码 + shim）
+1. `all_reduce.cpp` `ar_createTp4NativePhaseGraph`：gate `commSize != 4` → 允许 4..8；`/4` → `/commSize`；8-rank RS recv 不加 rank 偏移。
+2. `hccl.cpp` `hcclTp4NativeGraphCreate`：commSize 4|8、scaleup==commSize、`count%8`、dtype bf16|fp32|uint8|int32、count 无上限。
+3. `hpu_native_replay.cpp` shim v3：`hcclEp8NativeGraphCreate` → `hcclTp4NativeGraphCreate`，phase 0/1/2 直传，phase2 AllGather redop `OpNone → Sum`；`hcclEp8NativeGraphVersion() → 1`。
+4. `hcl_collective_routines.cpp`：`replayNativeBatch` / `replayNativeCapture` 支持 ranks≥4（0..2 phase）。
+5. `context_manager.cpp`：`getCommSize() == 4` → `>= 4`。
+6. Synapse（6de1f66）：`synapse-bounded-reindex.patch` + `synapse-program-window.patch` 重编 libSynapse。
+
+验证：`check_ep8_native_hccl.py` RS bf16/fp32 与 AG bf16/uint8/int32 bit_exact=true（大 count M=384/768 有线外残留，不影响模型）；需 `HCL_IMB_SIZE=33554432`。
+
+---
+
+## 4. 关键复现命令
+
+```bash
+# DeepInfer decode（C1 例；C64: ONLY=32 DFLASH=8 NEXTN=3；C128: ONLY=64 DFLASH=16 NEXTN=3 MBT=1024 JOINT_PLAN=0）
+source ~/habanalabs-venv/bin/activate; cd ~/Gaudi-deepinfer
+. tools/gaudi/env_native.sh
+export LD_PRELOAD=/data/tmp/eager_concat_adapter/libeager_concat_cache_key.so:${LD_PRELOAD}
+export DEEPINFER_HPU_KV_BUCKETS=512 DEEPINFER_HPU_KV_BUCKETS_STRICT=1
+export DEEPINFER_HPU_ONLY_BUCKETS=1,6 DEEPINFER_HPU_DFLASH_ONLY_BUCKETS=1
+CKPT=/mnt/data14t/models/DeepSeek-V4.1-Flash-1214-UNCENSORED
+COMMON="USE_ENV_NATIVE=1 DEEPINFER_HPU_EXACT=0 DEEPINFER_HPU_TPC=1 DSPARK=1 PDF_SAMPLING=1 PROMPT_SOURCE=distinct128 PROMPT_TOKENS=128 MAX_TOKENS=128 ROUNDS=3 KEEP_GOING=1"
+env $COMMON LOG_DIR=/data/tmp/di-bench RUN_ID=1214_c1 NEXTN=5 bash tools/gaudi/run_bench_engine.sh $CKPT c1
+
+# DeepInfer prefill（p32k1 最佳）
+USE_ENV_NATIVE=0 ALLOW_EAGER_PIPELINE=1 DEEPINFER_HPU_EXACT=0 DEEPINFER_HPU_TPC=1 DEEPINFER_HPU_NATIVE_REPLAY=0 \
+DEEPINFER_HPU_PREFILL_SEQ_SPLIT=1 DEEPINFER_HPU_N256_PREFILL_FAST=1 \
+DEEPINFER_HPU_PREFILL_COLLECTIVE_CHUNK=8192 DEEPINFER_HPU_N256_PREFILL_ROW_CHUNK=16384 \
+NEXTN=0 PROMPT_SOURCE=realistic MAX_TOKENS=1 ROUNDS=3 \
+LOG_DIR=/data/tmp/di-bench RUN_ID=prefill_p32k1 bash tools/gaudi/run_bench_engine.sh $CKPT p32k1
+
+# wright 1214 dealignai（1M 上下文 + DSpark-3 + FP8 KV）
+cd /home/ubuntu/wright
+./.venv/bin/wright --step-transport native --host 0.0.0.0 --port 18099 \
+  --ctx-size 1048576 --parallel 64 --spec-draft-n-max 3 -ctk fp8 -ctv fp8 \
+  -m /mnt/data14t/models/DeepSeek-V4.1-Flash-1214-UNCENSORED
+```
+
+模型路径：
+- 1214 dealignai（推荐）：`/mnt/data14t/models/DeepSeek-V4.1-Flash-1214-UNCENSORED`
+- 1214 OpenUncensored：`/mnt/data14t/models/DeepSeek-V4.1-Flash-1214-Uncensored`
+- 1017 dealignai：`/data/models/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8`
+
+---
+
+## 5. 参考（社区地址）
+
+- 基线：https://github.com/Arthurzxy/Gaudi-deepinfer （`d49eb60` = wave6 `9cc88f1`）
+- 活跃开发 fork：https://github.com/QPQI-GHZ/DeepInfer （wave8-kernels / wave9-decode / wave10-correct-fast / wave11-correct-fast）
+- 讨论：https://github.com/deepseek-ai/DeepInfer/discussions/401
+- 1Cat native-runtime：https://github.com/1CatAI/1Cat-vLLM-Gaudi
+- 其他 Gaudi2 方案：haohervchb/Gaudi2-dsv41、abotsis/wright、thediymaker/gaudi-cookbook、JChen-318/GaudiInfer、tracycam/GaudiRT
+- 1214 模型：Lyber AI × DealignAI `dealignai/DeepSeek-V4.1-Flash-1214-UNCENSORED`；OpenUncensored 版
+
+---
+
+## 6. 变更记录
+
+- **2026-12-19**：主推模型切换为 1214 dealignai；C128 首次跑通（1171.8 tok/s）；新增 C1/C8/C64/C128、1M 上下文（wright + DSpark-3 + FP8 KV）、prefill 调参结果；补充 `hpu_n256_fast`、eager concat adapter、HCL ranks≥4 replay、KV 桶 strict 等修复；详见 [2026-12-19-optimization-report.md](2026-12-19-optimization-report.md)。
+- **2026-12-17**：EP8 native replay 跑通（HCL Ep8 API shim + 重编 libhcl/libSynapse），1017 dealignai FP8 首次 C1/C8/C64 基准。
