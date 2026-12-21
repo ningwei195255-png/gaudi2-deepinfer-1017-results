@@ -138,3 +138,29 @@ cd /home/ubuntu/wright
 
 - **2026-12-19**：主推模型切换为 1214 dealignai；C128 首次跑通（1171.8 tok/s）；新增 C1/C8/C64/C128、1M 上下文（wright + DSpark-3 + FP8 KV）、prefill 调参结果；补充 `hpu_n256_fast`、eager concat adapter、HCL ranks≥4 replay、KV 桶 strict 等修复；详见 [2026-12-19-optimization-report.md](2026-12-19-optimization-report.md)。
 - **2026-12-17**：EP8 native replay 跑通（HCL Ep8 API shim + 重编 libhcl/libSynapse），1017 dealignai FP8 首次 C1/C8/C64 基准。
+
+---
+
+## 2026-12-21 更新：8×Gaudi2 g2m_server 优化与 1Cat-vLLM-Gaudi 复刻
+
+- 详细总结：`AI-memory-Gaudi2-1CatRT-20261221.md`；主报告：`1CatAI-DeepSeek-API-repro-20261220.md`
+- 对标：1CatAI 现网（api.1catai.com，Gaudi2 后端）+ LynxLab 8×Gaudi2 截图（Prefill 峰值 63.8K、单人 290–563、C64 5,263–8,928、C256 9,660/14,612、百万 32 并发 3,007、检索 904/904、缓存 96.27%）。
+- 41 机 g2m_server（DeepSeek-V4.1-Flash-1214-UNCENSORED，DP8×EP8）最优：
+
+| 指标 | 1Cat 现网实测 | LynxLab 截图 | 41 g2m 最优 |
+|---|---:|---:|---:|
+| 单流 decode/E2E | 271 wall / 354 网关 / 337–420 分段 | 290–563 | 254–256 tok/s |
+| Prefill 单流 | 20.4K（23K）/ 35.3K（50K） | 63.8K 峰值 | 27.7K（单路 128K）；16×48K 并发峰值 47.3K |
+| 并发 Prefill 聚合 | 未测 | 63.8K | 32×12K 12.4K（串行 slice） |
+| C64 | 未测 | 5,263–8,928 | 满载 8,223 / E2E 7,743 |
+| C128 | 未测 | 截图无 C128 | 满载 9,472 / E2E 8,944（热共享规则）；英文写作稳态 4,744 / E2E 4,097 |
+| C256 | 未测 | 9,660 / 峰值 14,612 | 未测（DP8×EP8 128 槽上限） |
+| 百万 32 并发 | 支持 1M（冷守卫 200K） | 3,007 | C32 E2E 1,128 / 满载 2,194；C64 E2E 1,279 / 满载 2,629 |
+| 128K×128 长上下文 | 未压测 | 1M 上下文 | 共享检索 TTFT p50 37.3s / p95 65.1s（tail 优化）；写作 128 路活跃 ~392 tok/s |
+| 检索 / 缓存 | 100% / prefix cache 生效 | 904/904 / 96.27% | 384/384（100%）/ 99.2–99.99% |
+
+- Prefill 四模式（`G2M_PF_MACRO_T`/`G2M_CHUNKED_PREFILL_SLICE`/`G2M_PREFILL_SHARE_PCT`）零收益；EP8TRACE：486 次 `CMD_PREFILL_SLICE` 零重叠（busy 88.0/103.97s，util 84.7%），`CMD_PREFILL_DP` 0 次 → 并发聚合低的根因是预填严格串行。
+- DP wave：`dp_pf_max_len=131072` 后 DP 命令 0→17，但 wave 单命令 6.1s/96K tok 且阻塞 decode（T2 7,292 < base 12,447）；`sram_pf_ok` 去 `!dp_mode` 补丁在本配置（world==8 → `use_hbm_fp8_moe_=true、use_sram_fp8_moe_=false`）为无操作；真门是 `hbm_pf_ok`（DP8 下 `is_dp2_tp4()=false`，fast_pf128 本就真），慢在 `run_prefill_chunk(use_dp=true)` 全局分支。仪器化探针 `pfprobe-zfYT9n` 待跑。
+- 百万共享合成文档：Bridge 精确起点版 C64 E2E 1,278.8 / 满载 2,629（两轮均值），C32 E2E 1,128 / 满载 2,194；首字 p50/p95 C64 22.46/40.25s、C32 13.21/22.56s。C128@1M 需每 rank 16 槽（当前 1M 仅 8 槽/rank → C64 上限）。
+- B 线 1Cat-vLLM-Gaudi（4×Gaudi2 TP4×PP1，容器 `dsv41-1cat-repro`，:18552）：12-21 重启要点——`settings.json` 带 `VLLM_HPU_DSV41_DSPARK=1` 会走 unique 加载，addon manifest（schema 1）与 `prepare_native_libraries` 的完整 unique manifest 同名冲突；正解用 `baseline.json`（无 DSPARK，含 WOA_OUTPUT_ROUNDTRIP=0 + PREFILL_OUTPUT_PROJECTION=0 绕 NaN）+ `--v2 --enable-prefix-caching`；启动 ~28min。12-21 4 卡实测：T1 128K 5,190 tok/s，T2 32×12K 986 tok/s；12-20 16K 验收 prefill 1,519 tok/s / decode 473 tok/s。
+- 1CatRT（V100 SM70，非 Gaudi2）完整部署参数见 `catrt1bed/docs/sm70_deployment_guide.md` 与 `crates/onecat-cli/src/cli_args.rs`：`onecat serve --model … --pack-dir … --tp 4 --pp 4 --pp-stage 0 --pp-master …:29500 --kv-codec int8`；`onecat engram` 生成 Engram 侧车；DSpark5 目录或 `ONECAT_DSPARK_DIR`；2.0.1 新增 PP2×TP8。
