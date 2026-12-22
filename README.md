@@ -164,3 +164,14 @@ cd /home/ubuntu/wright
 - 百万共享合成文档：Bridge 精确起点版 C64 E2E 1,278.8 / 满载 2,629（两轮均值），C32 E2E 1,128 / 满载 2,194；首字 p50/p95 C64 22.46/40.25s、C32 13.21/22.56s。C128@1M 需每 rank 16 槽（当前 1M 仅 8 槽/rank → C64 上限）。
 - B 线 1Cat-vLLM-Gaudi（4×Gaudi2 TP4×PP1，容器 `dsv41-1cat-repro`，:18552）：12-21 重启要点——`settings.json` 带 `VLLM_HPU_DSV41_DSPARK=1` 会走 unique 加载，addon manifest（schema 1）与 `prepare_native_libraries` 的完整 unique manifest 同名冲突；正解用 `baseline.json`（无 DSPARK，含 WOA_OUTPUT_ROUNDTRIP=0 + PREFILL_OUTPUT_PROJECTION=0 绕 NaN）+ `--v2 --enable-prefix-caching`；启动 ~28min。12-21 4 卡实测：T1 128K 5,190 tok/s，T2 32×12K 986 tok/s；12-20 16K 验收 prefill 1,519 tok/s / decode 473 tok/s。
 - 1CatRT（V100 SM70，非 Gaudi2）完整部署参数见 `catrt1bed/docs/sm70_deployment_guide.md` 与 `crates/onecat-cli/src/cli_args.rs`：`onecat serve --model … --pack-dir … --tp 4 --pp 4 --pp-stage 0 --pp-master …:29500 --kv-codec int8`；`onecat engram` 生成 Engram 侧车；DSpark5 目录或 `ONECAT_DSPARK_DIR`；2.0.1 新增 PP2×TP8。
+
+---
+
+## 2026-12-22 更新：g2m 1M 三档最终状态（暂停让卡，HBM 已释放）
+
+- 41 机 8×Gaudi2 已全部释放至 768 MiB 基线（无 g2m/vLLM/测试进程）；剩余 comfy lanes 仍停。
+- 最终最佳二进制 `17310a8d`（relfix + #002 + bridge + admit(take=2/对齐宏块) + O(NlogN) BPE+thread_local 词缓存 + overlap-pf256 尾块）：
+  - 1M C32：E2E 1,161.2 / 稳态 2,209.8，ttft 11.73/20.24s
+  - 1M C64：E2E 1,260.5 / 稳态 2,650.4，ttft 23.33/41.87s
+  - **1M C128：E2E 1,300.4 / 稳态 2,832.2，ttft 46.52/89.85s，128/128，共同输出 37.5s（37/37 整秒、7/7 5s 窗口）**
+- 详细：`AI-memory-Gaudi2-1CatRT-20261222.md`；主报告 `1CatAI-DeepSeek-API-repro-20261220.md`（§8.5）。
