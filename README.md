@@ -175,3 +175,17 @@ cd /home/ubuntu/wright
   - 1M C64：E2E 1,260.5 / 稳态 2,650.4，ttft 23.33/41.87s
   - **1M C128：E2E 1,300.4 / 稳态 2,832.2，ttft 46.52/89.85s，128/128，共同输出 37.5s（37/37 整秒、7/7 5s 窗口）**
 - 详细：`AI-memory-Gaudi2-1CatRT-20261222.md`；主报告 `1CatAI-DeepSeek-API-repro-20261220.md`（§8.5）。
+
+
+---
+
+## 2026-12-24 更新：g2m 朋友测试全部完成 — 最终最快 `build_t10`
+
+- 最终二进制：`build_t10/runtime/g2m`（sha256 `ffa32673…`，gate passed、agents 2/2·8/8·16/16）；朋友测试已于 12-24 07:45 结束，41 机 8 卡空闲（768 MiB 基线）。
+- 1M C32：E2E 2,508.0 / 稳态 3,020.3（t10h）；2,503.4 / 2,997.2（t10c）；probe30 arm 上限 2,580.9 / 3,127.0
+- 1M C64：2,484.8 / 3,011.6（t10c）；稳态 3,025.4（t10h）
+- 1M C128：2,728.4 / 3,320.8（t10c）；稳态 3,323.7（t10b）；p50/p95 11.13 / 11.35s（t10p）
+- 相对旧 best `17310a8d`：C32 E2E +116% / 稳态 +37%；C64 +97% / +14%；C128 +110% / +17%
+- 对 1Cat 截图：C32 稳态 +0.4%～+4%，C128 稳态 +10.5%，C128 E2E −9.3%，C32 E2E −16.6%，C64 稳态仍低；单人 decode / prefill / C256 / 检索未达标或未测
+- 详见 `Gaudi2-DeepSeek-V4.1-g2m-朋友测试最终总结-20261224.md`（本仓库），以及 `friend-method-gaudi-check-1222.md` §3.10.7–3.10.8、`Gaudi2-DeepSeek-V4.1-g2m-部署总结-20261222.md` §3.3
+- 数据包：`friend-final-20261224-dump/friend_r12_results.tgz`（r12 logs/json + build_t10 二进制，25MB）、`friend_fullpage_t10.tgz`（t10 源码，1.6MB）
